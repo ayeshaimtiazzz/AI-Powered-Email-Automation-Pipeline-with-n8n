@@ -1,0 +1,398 @@
+{
+  "name": "Email AI Triage Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [{ "mode": "everyMinute" }]
+        },
+        "filters": {
+          "readStatus": "unread"
+        },
+        "options": {
+          "attachmentsPrefix": "attachment_"
+        }
+      },
+      "id": "node_gmail_trigger",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      },
+      "notes": "Polls Gmail every minute for unread emails. Connect your Gmail account via OAuth2 in n8n credentials."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sanitise and extract the fields we need from the Gmail trigger\nconst item = $input.item.json;\n\nconst subject  = item.subject  || '(no subject)';\nconst sender   = item.from     || 'unknown@example.com';\nconst bodyText = item.text     || item.snippet || '';\nconst date     = item.date     || new Date().toISOString();\n\n// Truncate very long emails to keep OpenAI cost low (first 1500 chars)\nconst truncatedBody = bodyText.slice(0, 1500);\n\nreturn [{\n  json: {\n    subject,\n    sender,\n    bodyText: truncatedBody,\n    date,\n    messageId: item.id || ''\n  }\n}];"
+      },
+      "id": "node_prepare",
+      "name": "Prepare Email Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300],
+      "notes": "Extracts and cleans up the relevant fields from the Gmail payload."
+    },
+    {
+      "parameters": {
+        "authentication": "apiKey",
+        "resource": "chat",
+        "operation": "message",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are an expert email triage assistant. Your job is to classify and summarise emails for a busy professional.\n\nClassification rules:\n- urgent: requires action TODAY (deadlines, emergencies, interview invites, job offers, payment issues)\n- follow-up: needs a response but not today (general queries, proposals, requests)\n- spam: promotional, newsletters, unsolicited marketing\n- informational: FYI only, no action needed (receipts, notifications, updates)\n\nYou MUST respond with ONLY valid JSON. No explanation, no markdown, no backticks.\nSchema: {\"category\": \"urgent|follow-up|spam|informational\", \"summary\": \"2-3 sentence plain-English summary\", \"priority_score\": 1-10}"
+            },
+            {
+              "role": "user",
+              "content": "Classify and summarise this email:\n\nFrom: {{ $json.sender }}\nSubject: {{ $json.subject }}\nDate: {{ $json.date }}\n\nBody:\n{{ $json.bodyText }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.2,
+          "maxTokens": 300
+        }
+      },
+      "id": "node_openai",
+      "name": "AI Classify & Summarise",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1,
+      "position": [680, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI account"
+        }
+      },
+      "notes": "Calls GPT-4o-mini. Cheap (~$0.0001/email) and fast. Change to gpt-4o if you need higher accuracy."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the JSON string returned by OpenAI\nconst raw = $input.item.json.message?.content || $input.item.json.text || '{}';\n\nlet parsed;\ntry {\n  // Strip any accidental markdown fences GPT sometimes adds\n  const cleaned = raw.replace(/```json|```/g, '').trim();\n  parsed = JSON.parse(cleaned);\n} catch (e) {\n  // Fallback if GPT returns unexpected format\n  parsed = {\n    category: 'informational',\n    summary: raw.slice(0, 200),\n    priority_score: 1\n  };\n}\n\n// Merge with upstream email fields\nconst upstream = $('Prepare Email Data').item.json;\n\nreturn [{\n  json: {\n    ...upstream,\n    category: parsed.category       || 'informational',\n    summary:  parsed.summary        || '(no summary)',\n    priority_score: parsed.priority_score || 1,\n    processed_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node_parse_ai",
+      "name": "Parse AI Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300],
+      "notes": "Safely parses the OpenAI JSON response and merges it with email metadata."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.category }}",
+              "operation": "equal",
+              "value2": "urgent"
+            }
+          ]
+        }
+      },
+      "id": "node_if_urgent",
+      "name": "Is Urgent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1120, 300],
+      "notes": "Routes urgent emails to Telegram notification AND Notion. All others go straight to Notion."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "🚨 *URGENT EMAIL*\n\n📧 *From:* {{ $json.sender }}\n📌 *Subject:* {{ $json.subject }}\n⏰ *Received:* {{ $json.date }}\n\n📝 *Summary:*\n{{ $json.summary }}\n\n🔥 *Priority Score:* {{ $json.priority_score }}/10",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "node_telegram",
+      "name": "Telegram Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1340, 160],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      },
+      "notes": "Sends a formatted Telegram message for urgent emails only."
+    },
+    {
+      "parameters": {
+        "resource": "databasePage",
+        "operation": "create",
+        "databaseId": "={{ $env.NOTION_DATABASE_ID }}",
+        "title": "={{ $json.subject }}",
+        "propertiesUi": {
+          "propertyValues": [
+            {
+              "key": "Sender",
+              "type": "rich_text",
+              "textValue": "={{ $json.sender }}"
+            },
+            {
+              "key": "Category",
+              "type": "select",
+              "selectValue": "={{ $json.category }}"
+            },
+            {
+              "key": "Priority Score",
+              "type": "number",
+              "numberValue": "={{ $json.priority_score }}"
+            },
+            {
+              "key": "Summary",
+              "type": "rich_text",
+              "textValue": "={{ $json.summary }}"
+            },
+            {
+              "key": "Received At",
+              "type": "date",
+              "dateValue": "={{ $json.date }}"
+            },
+            {
+              "key": "Processed At",
+              "type": "date",
+              "dateValue": "={{ $json.processed_at }}"
+            },
+            {
+              "key": "Status",
+              "type": "select",
+              "selectValue": "To Review"
+            }
+          ]
+        }
+      },
+      "id": "node_notion_urgent",
+      "name": "Notion — Create Task (Urgent)",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2,
+      "position": [1560, 160],
+      "credentials": {
+        "notionApi": {
+          "id": "REPLACE_WITH_YOUR_NOTION_CREDENTIAL_ID",
+          "name": "Notion account"
+        }
+      },
+      "notes": "Creates a Notion task for urgent emails. Connect to the Notion database you set up."
+    },
+    {
+      "parameters": {
+        "resource": "databasePage",
+        "operation": "create",
+        "databaseId": "={{ $env.NOTION_DATABASE_ID }}",
+        "title": "={{ $json.subject }}",
+        "propertiesUi": {
+          "propertyValues": [
+            {
+              "key": "Sender",
+              "type": "rich_text",
+              "textValue": "={{ $json.sender }}"
+            },
+            {
+              "key": "Category",
+              "type": "select",
+              "selectValue": "={{ $json.category }}"
+            },
+            {
+              "key": "Priority Score",
+              "type": "number",
+              "numberValue": "={{ $json.priority_score }}"
+            },
+            {
+              "key": "Summary",
+              "type": "rich_text",
+              "textValue": "={{ $json.summary }}"
+            },
+            {
+              "key": "Received At",
+              "type": "date",
+              "dateValue": "={{ $json.date }}"
+            },
+            {
+              "key": "Processed At",
+              "type": "date",
+              "dateValue": "={{ $json.processed_at }}"
+            },
+            {
+              "key": "Status",
+              "type": "select",
+              "selectValue": "To Review"
+            }
+          ]
+        }
+      },
+      "id": "node_notion_other",
+      "name": "Notion — Create Task (Other)",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2,
+      "position": [1340, 440],
+      "credentials": {
+        "notionApi": {
+          "id": "REPLACE_WITH_YOUR_NOTION_CREDENTIAL_ID",
+          "name": "Notion account"
+        }
+      },
+      "notes": "Creates a Notion task for non-urgent emails."
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_SHEETS_ID }}"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Email Log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp":      "={{ $json.processed_at }}",
+            "Sender":         "={{ $json.sender }}",
+            "Subject":        "={{ $json.subject }}",
+            "Category":       "={{ $json.category }}",
+            "Priority Score": "={{ $json.priority_score }}",
+            "Summary":        "={{ $json.summary }}",
+            "Received At":    "={{ $json.date }}",
+            "Message ID":     "={{ $json.messageId }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node_sheets_urgent",
+      "name": "Sheets Log (Urgent)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [1780, 160],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "notes": "Appends a row to the 'Email Log' sheet for every processed email."
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_SHEETS_ID }}"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Email Log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp":      "={{ $json.processed_at }}",
+            "Sender":         "={{ $json.sender }}",
+            "Subject":        "={{ $json.subject }}",
+            "Category":       "={{ $json.category }}",
+            "Priority Score": "={{ $json.priority_score }}",
+            "Summary":        "={{ $json.summary }}",
+            "Received At":    "={{ $json.date }}",
+            "Message ID":     "={{ $json.messageId }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node_sheets_other",
+      "name": "Sheets Log (Other)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [1560, 440],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      },
+      "notes": "Appends a row for non-urgent emails."
+    },
+    {
+      "parameters": {},
+      "id": "node_error_trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [240, 560],
+      "notes": "Catches any workflow execution errors."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "⚠️ *n8n Pipeline Error*\n\n*Workflow:* {{ $json.workflow.name }}\n*Node:* {{ $json.execution.lastNodeExecuted }}\n*Error:* {{ $json.execution.error.message }}\n*Time:* {{ $now.toISO() }}\n\nCheck your n8n dashboard for details.",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "node_error_notify",
+      "name": "Error Notification",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [460, 560],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      },
+      "notes": "Sends a Telegram message if anything in the pipeline fails."
+    }
+  ],
+  "connections": {
+    "Gmail Trigger": {
+      "main": [[{ "node": "Prepare Email Data", "type": "main", "index": 0 }]]
+    },
+    "Prepare Email Data": {
+      "main": [[{ "node": "AI Classify & Summarise", "type": "main", "index": 0 }]]
+    },
+    "AI Classify & Summarise": {
+      "main": [[{ "node": "Parse AI Response", "type": "main", "index": 0 }]]
+    },
+    "Parse AI Response": {
+      "main": [[{ "node": "Is Urgent?", "type": "main", "index": 0 }]]
+    },
+    "Is Urgent?": {
+      "main": [
+        [{ "node": "Telegram Alert", "type": "main", "index": 0 }],
+        [{ "node": "Notion — Create Task (Other)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Telegram Alert": {
+      "main": [[{ "node": "Notion — Create Task (Urgent)", "type": "main", "index": 0 }]]
+    },
+    "Notion — Create Task (Urgent)": {
+      "main": [[{ "node": "Sheets Log (Urgent)", "type": "main", "index": 0 }]]
+    },
+    "Notion — Create Task (Other)": {
+      "main": [[{ "node": "Sheets Log (Other)", "type": "main", "index": 0 }]]
+    },
+    "Error Trigger": {
+      "main": [[{ "node": "Error Notification", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["email", "ai", "automation", "portfolio"],
+  "meta": {
+    "instanceId": "local",
+    "templateCredsSetupCompleted": false
+  }
+}

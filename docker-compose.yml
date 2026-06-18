@@ -1,0 +1,42 @@
+version: "3.8"
+
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: email-ai-pipeline
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # ── Core ──────────────────────────────────────────────
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678/
+
+      # ── Timezone ──────────────────────────────────────────
+      - GENERIC_TIMEZONE=Asia/Karachi
+
+      # ── Persistence & Security ────────────────────────────
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+
+      # ── Pass-through env vars for use inside workflows ────
+      - GROK_API_KEY=${GROK_API_KEY}
+      - NOTION_API_KEY=${NOTION_API_KEY}
+      - NOTION_DATABASE_ID=${NOTION_DATABASE_ID}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+      - GOOGLE_SHEETS_ID=${GOOGLE_SHEETS_ID}
+
+    volumes:
+      - n8n_data:/home/node/.n8n         # workflow & credential storage
+      - ./workflow:/home/node/workflow    # exported workflow JSONs
+
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:5678/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  n8n_data:
+    driver: local
